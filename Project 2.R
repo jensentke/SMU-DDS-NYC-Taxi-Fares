@@ -1,44 +1,32 @@
 #Project starts here#
 
-#Download packages#
-install.packages("arrow")
+#Load packages#
 library(arrow)
 library(dplyr)
 library(lubridate)
 library(ggplot2)
 library(forcats)
+library(car)
+library(lmtest)
 
 #Bring in data#
-taxi_5 <- read_parquet(file.choose(), header = TRUE)
-taxi_6 <- read_parquet(file.choose(), header = TRUE)
-taxi_7 <- read_parquet(file.choose(), header = TRUE)
-
+taxi_5 <- read_parquet(file.choose())
+taxi_6 <- read_parquet(file.choose())
+taxi_7 <- read_parquet(file.choose())
 
 taxi_summer2019 <- bind_rows(taxi_5,taxi_6,taxi_7)
-head(taxi_summer2019)
 names(taxi_summer2019)
-glimpse(taxi_summer2019)
 
 #20,880,424 rows of data or trips provided in summer 2019.#
 
-#Makes time stamped data meaningful and easier to read.#
+#Makes time stamped data meaningful and easier to read#
 taxi_summer2019 <- taxi_summer2019 %>%
-  mutate(
-    tpep_pickup_datetime = as.POSIXct(tpep_pickup_datetime),
-    tpep_dropoff_datetime = as.POSIXct(tpep_dropoff_datetime)
-  )
+  mutate(tpep_pickup_datetime = as.POSIXct(tpep_pickup_datetime), tpep_dropoff_datetime = as.POSIXct(tpep_dropoff_datetime))
 
 #Cleaning data for negatives/zero fares, etc#
 taxi_clean <- taxi_summer2019 %>%
-  filter(
-    !is.na(tpep_pickup_datetime),
-    fare_amount > 0,
-    total_amount > 0,
-    trip_distance >= 0,
-    passenger_count >= 0,
-    !PULocationID %in% c(264, 265),
-    !DOLocationID %in% c(264, 265)
-  )
+  filter(!is.na(tpep_pickup_datetime), fare_amount > 0,total_amount > 0,trip_distance >= 0,passenger_count >= 0,
+    !PULocationID %in% c(264, 265),!DOLocationID %in% c(264, 265))
 
 #New Columns for additional analysis#
 taxi_clean <- taxi_clean %>%
@@ -50,20 +38,17 @@ taxi_clean <- taxi_clean %>%
     pickup_year = year(tpep_pickup_datetime), # year - all 2019
     pickup_ym = format(tpep_pickup_datetime, "%Y-%m"), # "2019-01"
     pickup_hour = hour(tpep_pickup_datetime), # 0-23
-    fare_pretip = total_amount - tip_amount, ### fare amount before tip
-    tip_pct = if_else(fare_pretip > 0, tip_amount / fare_pretip * 100, NA_real_), ### tip % on base fare
+    fare_pretip = total_amount - tip_amount, ### total amount before tip
+    tip_pct = if_else(fare_pretip > 0, tip_amount / fare_pretip * 100, NA_real_), ### tip % on total before tip
     tip_share_of_total = if_else(total_amount > 0, tip_amount / total_amount * 100, NA_real_), ### tip% on total
     airport_trip = if_else(airport_fee >0, 1,0), ### was it an airport trip
     tip_pct_airport = if_else(airport_trip == 1, tip_pct, NA_real_), ### Percent tip for airport trip
-    tip_per_passenger = if_else(passenger_count > 0, #### Tip % by passenger
+    tip_per_passenger = if_else(passenger_count > 0, #### Tip amount by passenger
                                 tip_amount / passenger_count, NA_real_),
     dist_bin = cut(trip_distance, ###distance of trips in mile bins
                    breaks = c(seq(0, 9, by = 1), Inf), right = FALSE, include.lowest = TRUE,
                    labels = c("0-1","1-2","2-3","3-4","4-5","5-6","6-7","7-8","8-9","9+")),
-    paid_by_card = as.integer(payment_type == 1) ### tips by payment type (cash not recorded)
-  )
-
-glimpse(taxi_clean)
+    paid_by_card = as.integer(payment_type == 1) ### tips by payment type (cash not recorded))
 
 #Format pickup and dropoff locations as factor#
 taxi_clean$PULocationID=as.factor(taxi_clean$PULocationID)
@@ -93,7 +78,7 @@ tips_pickup %>% filter(total_trips >= 1000) %>% arrange(desc(avg_tip)) %>% head(
 tips_dropoff %>% filter(total_trips >= 1000) %>% arrange(desc(avg_tip)) %>% head(20)
 
 #Plot top 20 pickup locations by average tip#
-tips_pickup %>% slice_max(avg_tip, n = 20) %>%
+tips_pickup %>% filter(total_trips >= 1000) %>% slice_max(avg_tip, n = 20) %>%
   ggplot(aes(x = reorder(PULocationID, avg_tip), y = avg_tip)) +
   geom_col(fill = "steelblue") +
   geom_text(aes(label = paste0("$", avg_tip)), vjust = -0.5, size = 3.5) +
@@ -102,7 +87,7 @@ tips_pickup %>% slice_max(avg_tip, n = 20) %>%
        x = "Pickup Location ID", y = "Average Tip Amount ($)")
 
 #Plot top 20 dropoff locations by average tip#
-tips_dropoff %>% slice_max(avg_tip, n = 20) %>%
+tips_dropoff %>% filter(total_trips >= 1000) %>% slice_max(avg_tip, n = 20) %>%
   ggplot(aes(x = reorder(DOLocationID, avg_tip), y = avg_tip)) +
   geom_col(fill = "purple") +
   geom_text(aes(label = paste0("$", avg_tip)), vjust = -0.5, size = 3.5) +
@@ -128,16 +113,16 @@ ggplot(dropoff_analysis, aes(x = avg_fare, y = avg_tip)) +
 #Plot Trip Distance vs Average Tip by dropoff location#
 ggplot(dropoff_analysis, aes(x = avg_distance, y = avg_tip)) +
   geom_point(color = "steelblue") +
-  geom_smooth(method = "lm", se = FALSE) + annotate("text", x = -Inf, y = Inf, hjust = -0.2, vjust = 1.5,
-           label = paste0("r = ", round(cor(dropoff_analysis$avg_distance, dropoff_analysis$avg_tip), 3)))
-+  labs(title = "Trip Distance vs. Average Tip by Drop-off Location", x = "Average Distance (Miles)", y = "Average Tip ($)")
+  geom_smooth(method = "lm", se = FALSE) +
+  annotate("text", x = -Inf, y = Inf, hjust = -0.2, vjust = 1.5,
+           label = paste0("r = ", round(cor(dropoff_analysis$avg_distance, dropoff_analysis$avg_tip), 3))) +
+  labs(title = "Trip Distance vs. Average Tip by Drop-off Location", x = "Average Distance (Miles)", y = "Average Tip ($)")
 
 #Correlation table#
 cor(dropoff_analysis %>% select(avg_tip, avg_fare, avg_distance))
 
 #Noticed an outlier in both graphs. Want to remove the outlier and see how this affects correlation#
-dropoff_no_outlier <- dropoff_analysis %>%
-  filter(avg_tip < max(avg_tip))
+dropoff_no_outlier <- dropoff_analysis %>%  filter(avg_tip < max(avg_tip))
 
 cor(dropoff_no_outlier$avg_fare, dropoff_no_outlier$avg_tip)
 cor(dropoff_no_outlier$avg_distance, dropoff_no_outlier$avg_tip)
@@ -154,6 +139,8 @@ taxi_clean_airport = taxi_clean %>% filter(as.character(DOLocationID) %in% c("1"
     avg_fare = round(mean(fare_amount, na.rm = TRUE), 2),
     avg_distance = round(mean(trip_distance, na.rm = TRUE), 2))
 
+taxi_clean <- taxi_clean %>% mutate(fare_pretip = total_amount - tip_amount, tip_pct = if_else(fare_pretip > 0, tip_amount / fare_pretip * 100, NA_real_))
+
 #Compare tipping percent by airport#
 taxi_clean %>%
   filter(DOLocationID %in% c(1, 132, 138), payment_type == 1,
@@ -164,6 +151,7 @@ taxi_clean %>%
             median_tip_pct = round(median(tip_pct, na.rm = TRUE), 2))
 
 #Run ANOVA to compare the average tip amount by pickup and dropoff location#
+taxi_clean <- taxi_clean %>% mutate(pickup_dow_f = wday(tpep_pickup_datetime, week_start = 1, label = TRUE), pickup_hour = hour(tpep_pickup_datetime))
 set.seed(1)
 taxi_sample <- taxi_clean %>% slice_sample(n = 100000)
 summary(aov(tip_amount ~ PULocationID, data = taxi_sample))
@@ -216,6 +204,8 @@ taxi_sample %>%
             non_card = sum(payment_type != 1, na.rm = TRUE))
 
 #Add payment type to the existing model#
+taxi_clean <- taxi_clean %>% mutate(paid_by_card = as.integer(payment_type == 1))
+taxi_sample <- taxi_sample %>% mutate(paid_by_card = as.integer(payment_type == 1))
 fit_combined3 <- update(fit_combined2, . ~ . + paid_by_card)
 summary(fit_combined3)
 
@@ -224,7 +214,6 @@ anova(fit_combined2, fit_combined3)
 summary.lm(fit_combined3)$r.squared
 sqrt(mean(residuals(fit_combined3)^2))
 mean(abs(residuals(fit_combined3)))
-
 
 #Group uncommon pickup and drop-off locations into Other#
 taxi_sample <- taxi_sample %>% mutate(PULocationID = fct_lump_min(PULocationID, min = 100),
@@ -283,7 +272,7 @@ rmse_clean <- sqrt(mean((taxi_test_clean$tip_amount - pred_clean)^2))
 mae_clean <- mean(abs(taxi_test_clean$tip_amount - pred_clean))
 round(c(RMSE = rmse_clean, MAE = mae_clean), 3)
 
-#Compare original and cleaned models on identical test records. Slight improvement but not significant 1.746 and .968#
+#Compare original and cleaned models on identical test records. Slight improvement 1.746 and .968#
 pred_original <- predict(fit_train, newdata = taxi_test_clean)
 
 compare <- data.frame(
@@ -323,6 +312,10 @@ taxi_test2$PULocationID <- group_loc(taxi_test2$PULocationID, pu_keep)
 taxi_train2$DOLocationID <- group_loc(taxi_train2$DOLocationID, do_keep)
 taxi_test2$DOLocationID <- group_loc(taxi_test2$DOLocationID, do_keep)
 
+#Check tip amounts before log transformation#
+taxi_train2 %>% summarise(missing_tips = sum(is.na(tip_amount)),
+                          negative_tips = sum(tip_amount < 0, na.rm = TRUE))
+
 #Fit the final regression model#
 fit_final <- lm(tip_amount ~ PULocationID + DOLocationID +pickup_dow_f + factor(pickup_hour) +
                   fare_amount + trip_distance + paid_by_card,data = taxi_train2)
@@ -335,5 +328,81 @@ mae_final <- mean(abs(taxi_test2$tip_amount - pred_final))
 
 round(c(RMSE = rmse_final, MAE = mae_final), 3)
 
+#Check assumptions of the final original model#
+par(mfrow = c(2, 2))
+plot(fit_final)
+par(mfrow = c(1, 1))
+
+#Log transform tip amount to reduce skewness and extreme values#
+fit_log <- update(fit_final, log1p(tip_amount) ~ .)
+summary(fit_log)
+
+#Check LINE assumptions: linearity, normality, and equal variance#
+par(mfrow = c(2, 2))
+plot(fit_log)
+par(mfrow = c(1, 1))
+
+#Check linearity of fare amount and trip distance#
+crPlots(fit_final, terms = ~ fare_amount + trip_distance)
+
+#Test equal variance for original and log-transformed models#
+bptest(fit_final)
+bptest(fit_log)
+
+#Convert log predictions to dollars and evaluate test accuracy#
+pred_log <- expm1(predict(fit_log, newdata = taxi_test2))
+rmse_log <- sqrt(mean((taxi_test2$tip_amount - pred_log)^2))
+mae_log <- mean(abs(taxi_test2$tip_amount - pred_log))
+
+round(c(RMSE = rmse_log, MAE = mae_log), 3)
+round(c(RMSE = rmse_final, MAE = mae_final), 3)
+
 #Save final regression model and location mappings#
 saveRDS(list(model = fit_final, pu_keep = pu_keep,do_keep = do_keep), "taxi_final_model.rds")
+
+#Plots#
+#Compare tipping percent by airport#
+airport_plot <- taxi_clean %>%
+  filter(payment_type == 1, as.character(DOLocationID) %in% c("1", "132", "138"),
+         fare_pretip > 0, tip_amount >= 0) %>%
+  mutate(Airport = factor(as.character(DOLocationID), levels = c("1", "132", "138"),
+                          labels = c("Newark", "JFK", "LaGuardia"))) %>%
+  group_by(Airport) %>%
+  summarise(avg_tip_pct = mean(tip_pct, na.rm = TRUE), .groups = "drop")
+
+#Plot average tip percent by airport#
+ggplot(airport_plot, aes(Airport, avg_tip_pct)) + geom_col(fill = "steelblue") +
+  labs(title = "Average Tip Percentage by Airport",
+       x = "Drop-off Airport", y = "Average Tip (%)") + theme_minimal()
+
+#Summarize average tip percent by pickup day and hour#
+time_plot <- taxi_clean %>%
+  filter(payment_type == 1, fare_pretip > 0, tip_amount >= 0) %>%
+  group_by(pickup_dow_f, pickup_hour) %>%
+  summarise(avg_tip_pct = mean(tip_pct, na.rm = TRUE), .groups = "drop")
+
+#Plot average tip percent by pickup day and hour#
+ggplot(time_plot, aes(pickup_hour, pickup_dow_f, fill = avg_tip_pct)) +
+  geom_tile() + scale_fill_gradient(low = "white", high = "steelblue") +
+  scale_x_continuous(breaks = seq(0, 23, 3)) +
+  labs(title = "Average Tip Percentage by Day and Hour",
+       x = "Pickup Hour", y = "Pickup Day", fill = "Tip (%)") + theme_minimal()
+
+#Compare actual and predicted tips using test data#
+prediction_plot <- data.frame(Actual = taxi_test2$tip_amount, Predicted = pred_final)
+
+#Plot actual vs predicted tips#
+ggplot(prediction_plot, aes(Actual, Predicted)) +
+  geom_point(alpha = 0.15, color = "steelblue") +
+  geom_abline(intercept = 0, slope = 1, color = "red", linetype = "dashed") +
+  coord_equal() + labs(title = "Actual vs. Predicted Tips",
+                       x = "Actual Tip ($)", y = "Predicted Tip ($)") + theme_minimal()
+
+#Plot distribution of tip amounts for card payments#
+taxi_sample %>% filter(payment_type == 1, tip_amount >= 0) %>%
+  ggplot(aes(tip_amount)) +
+  geom_histogram(binwidth = 1, fill = "steelblue", color = "white") +
+  coord_cartesian(xlim = c(0, 30)) +
+  labs(title = "Credit-Card Tip Distribution",
+       subtitle = "Sampled trips; display zoomed to $0–$30",
+       x = "Tip Amount ($)", y = "Number of Trips") + theme_minimal()
