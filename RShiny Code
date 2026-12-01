@@ -1,0 +1,657 @@
+###############################################################################
+#  NYC YELLOW TAXI TIPPING DASHBOARD  --  May / June / July 2019
+#  -----------------------------------------------------------------------------
+#  Put this file (app.R) in a folder together with:
+#     yellow_tripdata_2019-05.parquet
+#     yellow_tripdata_2019-06.parquet
+#     yellow_tripdata_2019-07.parquet
+#     taxi_zone_lookup__1_.csv
+#
+#  First launch: the ~20M trips are cleaned (same rules as Project_2 script) and
+#  collapsed into small summary tables, saved as "taxi_tip_aggregates_v2.rds".
+#  This takes a few minutes ONCE. Every later launch loads the .rds in seconds.
+#  (Delete the .rds if you ever want to rebuild it.)
+#
+#  Run with:   shiny::runApp("path/to/folder")
+#
+#  Packages:   install.packages(c("shiny","shinydashboard","dplyr","readr",
+#                                 "arrow","lubridate","DT","plotly","scales"))
+###############################################################################
+
+suppressPackageStartupMessages({
+  library(shiny)
+  library(shinydashboard)
+  library(dplyr)
+  library(readr)
+  library(arrow)
+  library(lubridate)
+  library(DT)
+  library(plotly)
+  library(scales)
+})
+
+# ----------------------------------------------------------------------------
+# 0. CONFIG
+# ----------------------------------------------------------------------------
+# Folder holding the parquet files + zone lookup csv. Use "." if they sit next to app.R,
+# otherwise put the full path, e.g.  DATA_DIR <- "C:/Users/you/Downloads/taxi"
+# (use forward slashes, even on Windows)
+DATA_DIR   <- "C:/Users/tyler.jensen/OneDrive - POWER SONIC CORPORATION/Documents"
+CACHE_FILE <- file.path(DATA_DIR, "taxi_tip_aggregates_v2.rds")   # v2: tip % > 100% excluded
+
+SUM_COLS    <- c("rides", "tipped", "tip_sum", "fare_sum", "tippct_sum", "tippct_n")
+DIST_LABELS <- c("0-1","1-2","2-3","3-4","4-5","5-6","6-7","7-8","8-9","9+")  # script bins
+PAY_LEVELS  <- c("Credit card", "Cash", "Other")
+DAYS        <- c("Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday")
+MONTHS      <- c(`5` = "May", `6` = "June", `7` = "July")
+
+# one colour per borough (pickup / dropoff bar charts)
+BOROUGH_COLORS <- c("Manhattan" = "#08519c", "Brooklyn" = "#e6550d", "Queens" = "#31a354",
+                    "Bronx" = "#cb181d", "Staten Island" = "#756bb1", "EWR" = "#8c6d31",
+                    "Unknown" = "#969696")
+# heat maps: light (low) -> dark (high), same blue family as the other charts (#2c7fb8)
+BLUE_SCALE <- list(c(0, "#eaf3fa"), c(0.5, "#2c7fb8"), c(1, "#08306b"))
+
+# ----------------------------------------------------------------------------
+# 1. BUILD (ONCE) THE AGGREGATE TABLES FROM THE RAW PARQUET FILES
+#    Cleaning rules + derived fields mirror Project_2_-_Taxi_Tipping.R
+# ----------------------------------------------------------------------------
+summarise_sums <- function(d, keys) {
+  d %>%
+    group_by(across(all_of(keys))) %>%
+    summarise(
+      rides      = n(),
+      tipped     = sum(tip_amount > 0),
+      tip_sum    = sum(tip_amount),
+      fare_sum   = sum(fare_pretip),
+      tippct_sum = sum(tip_pct, na.rm = TRUE),
+      tippct_n   = sum(!is.na(tip_pct)),
+      .groups = "drop"
+    )
+}
+
+combine_parts <- function(parts, nm, keys) {
+  bind_rows(lapply(parts, `[[`, nm)) %>%
+    group_by(across(all_of(keys))) %>%
+    summarise(across(all_of(SUM_COLS), sum), .groups = "drop")
+}
+
+build_aggregates <- function(parquet_files) {
+  keep <- c("tpep_pickup_datetime", "PULocationID", "DOLocationID", "trip_distance",
+            "passenger_count", "payment_type", "fare_amount", "tip_amount", "total_amount")
+  
+  parts <- lapply(parquet_files, function(f) {
+    message("Reading and summarising ", basename(f), " ...")
+    d <- read_parquet(f, col_select = all_of(keep))
+    
+    d <- d %>%
+      filter(
+        !is.na(tpep_pickup_datetime),
+        fare_amount     > 0,
+        total_amount    > 0,
+        trip_distance  >= 0,
+        passenger_count >= 0,
+        !PULocationID %in% c(264, 265),
+        !DOLocationID %in% c(264, 265)
+      ) %>%
+      mutate(
+        PULocationID = as.integer(PULocationID),
+        DOLocationID = as.integer(DOLocationID),
+        pickup_date = as.Date(tpep_pickup_datetime),
+        pickup_hour = hour(tpep_pickup_datetime),
+        month       = month(tpep_pickup_datetime),
+        fare_pretip = total_amount - tip_amount,
+        # tip % is only valid when pre-tip fare > 0 AND tip <= 100% of the fare.
+        # A few rides have e.g. a $0.01 fare with an $82 tip (26,000%) - data errors that
+        # otherwise wreck averages for small groups such as EWR pickups.
+        tip_pct     = case_when(fare_pretip > 0 & tip_amount / fare_pretip <= 1 ~ tip_amount / fare_pretip * 100,
+                                TRUE ~ NA_real_),
+        dist_bin    = cut(trip_distance, breaks = c(seq(0, 9, by = 1), Inf),
+                          right = FALSE, include.lowest = TRUE, labels = DIST_LABELS),
+        pay         = factor(case_when(payment_type == 1 ~ "Credit card",
+                                       payment_type == 2 ~ "Cash",
+                                       TRUE              ~ "Other"), levels = PAY_LEVELS)
+      ) %>%
+      # a few stray records fall outside the study window - keep May 1 to Jul 31 2019
+      filter(pickup_date >= as.Date("2019-05-01"), pickup_date <= as.Date("2019-07-31"))
+    
+    out <- list(
+      od = summarise_sums(d, c("month", "pay", "PULocationID", "DOLocationID")),
+      tm = summarise_sums(d, c("pickup_date", "pickup_hour", "pay")),
+      ds = summarise_sums(d, c("month", "pay", "dist_bin"))
+    )
+    rm(d); gc(verbose = FALSE)
+    out
+  })
+  
+  list(
+    od = combine_parts(parts, "od", c("month", "pay", "PULocationID", "DOLocationID")),
+    tm = combine_parts(parts, "tm", c("pickup_date", "pickup_hour", "pay")) %>%
+      rename(date = pickup_date, hour = pickup_hour),
+    ds = combine_parts(parts, "ds", c("month", "pay", "dist_bin"))
+  )
+}
+
+# ----------------------------------------------------------------------------
+# 2. LOAD DATA (build the cache if needed)
+# ----------------------------------------------------------------------------
+if (file.exists(CACHE_FILE)) {
+  agg <- readRDS(CACHE_FILE)
+} else {
+  pq <- list.files(DATA_DIR, pattern = "yellow_tripdata_2019-0[567].*\\.parquet$",
+                   full.names = TRUE, ignore.case = TRUE)
+  if (length(pq) == 0)
+    stop("No yellow_tripdata_2019-05/06/07 parquet files found.\n",
+         "  Folder searched: ", normalizePath(DATA_DIR, mustWork = FALSE), "\n",
+         "  Files seen there: ", paste(head(list.files(DATA_DIR), 15), collapse = ", "), "\n",
+         "  Fix: move the parquet files into that folder, or set DATA_DIR at the top of app.R.")
+  # keep ONE file per month (guards against duplicate downloads like "..._1.parquet")
+  pq <- sort(pq)
+  pq <- pq[!duplicated(sub(".*yellow_tripdata_2019-(0[567]).*", "\\1", basename(pq)))]
+  message("Using parquet files: ", paste(basename(pq), collapse = ", "))
+  agg <- build_aggregates(pq)
+  saveRDS(agg, CACHE_FILE)
+}
+
+zone_file <- list.files(DATA_DIR, pattern = "taxi_zone_lookup.*\\.csv$",
+                        full.names = TRUE, ignore.case = TRUE)[1]
+if (is.na(zone_file))
+  stop("taxi_zone_lookup csv not found in ", normalizePath(DATA_DIR, mustWork = FALSE),
+       ". Put it there or set DATA_DIR at the top of app.R.")
+
+zones <- read_csv(zone_file, show_col_types = FALSE) %>%
+  mutate(
+    LocationID   = as.integer(LocationID),
+    Borough      = coalesce(Borough, "Unknown"),
+    Zone         = coalesce(Zone, "Unknown"),
+    service_zone = coalesce(service_zone, "N/A"),
+    airport      = case_when(LocationID == 1   ~ "Newark (EWR)",
+                             LocationID == 132 ~ "JFK",
+                             LocationID == 138 ~ "LaGuardia",
+                             TRUE              ~ NA_character_)
+  )
+
+BOROUGHS <- intersect(names(BOROUGH_COLORS), unique(zones$Borough))
+
+# origin-destination table with zone attributes attached for pickup (PU_) and dropoff (DO_)
+od <- agg$od %>%
+  left_join(zones %>% transmute(PULocationID = LocationID, PU_Borough = Borough, PU_Zone = Zone,
+                                PU_Service = service_zone, PU_Airport = airport),
+            by = "PULocationID") %>%
+  left_join(zones %>% transmute(DOLocationID = LocationID, DO_Borough = Borough, DO_Zone = Zone,
+                                DO_Service = service_zone, DO_Airport = airport),
+            by = "DOLocationID")
+
+tm <- agg$tm %>% mutate(month = month(date), dow = wday(date, week_start = 1))
+ds <- agg$ds %>% mutate(dist_bin = factor(dist_bin, levels = DIST_LABELS))
+
+# ----------------------------------------------------------------------------
+# 3. METRIC HELPERS
+#    total_tips   : sum of tip_amount
+#    avg_tip      : average tip amount per ride (all rides, $0 tips included)
+#    avg_tip_pct  : average of each ride's tip / (total_amount - tip) x 100
+#    pct_tipped   : % of rides with tip_amount > 0
+#    est_tip      : estimated tip per ride = avg tip % x average pre-tip fare
+# ----------------------------------------------------------------------------
+add_metrics <- function(d) {
+  d %>% mutate(
+    total_tips  = tip_sum,
+    avg_tip     = tip_sum / rides,
+    avg_tip_pct = tippct_sum / tippct_n,
+    pct_tipped  = 100 * tipped / rides,
+    avg_fare    = fare_sum / rides,
+    est_tip     = avg_tip_pct / 100 * avg_fare
+  )
+}
+
+roll <- function(d, keys) {
+  d %>%
+    group_by(across(all_of(keys))) %>%
+    summarise(across(all_of(SUM_COLS), sum), .groups = "drop") %>%
+    add_metrics()
+}
+
+metric_choices <- c(
+  "Average tip % of pre-tip fare" = "avg_tip_pct",
+  "Average tip per ride ($)"      = "avg_tip",
+  "Total tips ($)"                = "total_tips",
+  "% of rides that tipped"        = "pct_tipped",
+  "Estimated tip per ride ($)"    = "est_tip"
+)
+metric_labels <- setNames(names(metric_choices), metric_choices)
+
+stat_labels <- c(
+  rides       = "Rides",
+  total_tips  = "Total tips ($)",
+  avg_tip     = "Avg tip per ride ($)",
+  avg_tip_pct = "Avg tip % of pre-tip fare",
+  pct_tipped  = "% of rides tipped",
+  est_tip     = "Est. tip per ride ($)"
+)
+
+fmt_metric <- function(v, m) {
+  switch(m,
+         total_tips = dollar(v, accuracy = 1),
+         avg_tip    = dollar(v, accuracy = 0.01),
+         est_tip    = dollar(v, accuracy = 0.01),
+         paste0(round(v, 1), "%"))
+}
+
+# standard stats table (key columns first, then the 6 requested statistics)
+dt_stats <- function(d, page = 15, filter = "none") {
+  nk   <- match("rides", names(d)) - 1
+  keys <- names(d)[seq_len(nk)]
+  out  <- d[, c(keys, names(stat_labels))]
+  names(out) <- c(keys, unname(stat_labels))
+  datatable(out, rownames = FALSE, filter = filter,
+            options = list(pageLength = page, scrollX = TRUE)) %>%
+    formatCurrency(unname(stat_labels[c("total_tips", "avg_tip", "est_tip")]), digits = 2) %>%
+    formatRound(unname(stat_labels["rides"]), 0) %>%
+    formatRound(unname(stat_labels[c("avg_tip_pct", "pct_tipped")]), 2)
+}
+
+# generic bar / line chart; first column of d is the category label
+metric_plot <- function(d, metric, type = c("bar", "hbar", "line"), title = NULL, group = NULL) {
+  type <- match.arg(type)
+  lab  <- metric_labels[[metric]]
+  v    <- d[[metric]]
+  key  <- d[[1]]
+  txt  <- fmt_metric(v, metric)
+  hov  <- paste0(key, "<br>", lab, ": ", txt)
+  
+  if (type == "hbar") {
+    keys_chr <- as.character(key)
+    rng <- list(title = lab, range = c(0, max(v, na.rm = TRUE) * 1.18))
+    if (!is.null(group)) {                       # colour bars by group (borough) + legend
+      grp  <- factor(group, levels = intersect(names(BOROUGH_COLORS), unique(group)))
+      p <- plot_ly(x = v, y = keys_chr, color = grp, colors = unname(BOROUGH_COLORS[levels(grp)]),
+                   type = "bar", orientation = "h", text = txt, textposition = "outside",
+                   hoverinfo = "text", hovertext = paste0(hov, "<br>Borough: ", group)) %>%
+        layout(barmode = "overlay", legend = list(title = list(text = "Borough")))
+    } else {
+      p <- plot_ly(x = v, y = keys_chr, type = "bar", orientation = "h", text = txt,
+                   textposition = "outside", hoverinfo = "text", hovertext = hov,
+                   marker = list(color = "#2c7fb8"))
+    }
+    p <- p %>% layout(xaxis = rng,
+                      yaxis = list(title = "", automargin = TRUE,
+                                   categoryorder = "array", categoryarray = rev(keys_chr)))
+  } else if (type == "bar") {
+    p <- plot_ly(x = factor(as.character(key), levels = unique(as.character(key))), y = v,
+                 type = "bar", text = txt, textposition = "none",
+                 hoverinfo = "text", hovertext = hov, marker = list(color = "#2c7fb8")) %>%
+      layout(xaxis = list(title = names(d)[1]), yaxis = list(title = lab))
+  } else {
+    p <- plot_ly(x = key, y = v, type = "scatter", mode = "lines+markers",
+                 hoverinfo = "text", text = hov, line = list(color = "#2c7fb8")) %>%
+      layout(xaxis = list(title = names(d)[1]), yaxis = list(title = lab))
+  }
+  layout(p, title = title, margin = list(t = if (is.null(title)) 20 else 50))
+}
+
+# ----------------------------------------------------------------------------
+# 4. MODULE: pickup / dropoff location tab (Borough | Zone | Service Zone)
+# ----------------------------------------------------------------------------
+location_ui <- function(id, title) {
+  ns <- NS(id)
+  tagList(
+    fluidRow(box(
+      width = 12, status = "primary", solidHeader = TRUE, title = title,
+      fluidRow(
+        column(3, radioButtons(ns("level"), "Group by", c("Borough", "Zone", "Service Zone"))),
+        column(3, numericInput(ns("minrides"), "Minimum rides per group", 100, min = 0, step = 100)),
+        column(3, sliderInput(ns("topn"), "Groups shown in chart", min = 5, max = 40, value = 20, step = 1)),
+        column(3, helpText("The chart uses the metric chosen in the left sidebar. ",
+                           "The table always shows all statistics."))
+      ),
+      conditionalPanel(
+        sprintf("input['%s'] == 'Zone'", ns("level")),
+        checkboxGroupInput(ns("boros"), "Borough filter (bar chart only)",
+                           choices = BOROUGHS, selected = BOROUGHS, inline = TRUE)
+      )
+    )),
+    fluidRow(box(width = 12, plotlyOutput(ns("plot"), height = "520px"))),
+    fluidRow(box(width = 12, DTOutput(ns("tbl"))))
+  )
+}
+
+location_server <- function(id, data, side, metric) {
+  moduleServer(id, function(input, output, session) {
+    
+    keys <- reactive({
+      cols <- c(Borough = paste0(side, "_Borough"),
+                Zone    = paste0(side, "_Zone"),
+                `Service Zone` = paste0(side, "_Service"))
+      switch(input$level,
+             "Borough"      = cols["Borough"],
+             "Zone"         = cols[c("Zone", "Borough", "Service Zone")],
+             "Service Zone" = cols["Service Zone"])
+    })
+    
+    summ <- reactive({
+      k <- keys()
+      d <- data() %>%
+        group_by(across(all_of(unname(k)))) %>%
+        summarise(across(all_of(SUM_COLS), sum), .groups = "drop") %>%
+        add_metrics() %>%
+        filter(rides >= input$minrides)
+      names(d)[seq_along(k)] <- names(k)
+      d %>% arrange(desc(rides))
+    })
+    
+    output$plot <- renderPlotly({
+      d <- summ()
+      validate(need(nrow(d) > 0, "No groups meet the minimum-rides threshold."))
+      m <- metric()
+      if (input$level == "Zone") {
+        d <- d %>% filter(Borough %in% input$boros)
+        validate(need(nrow(d) > 0, "No zones match the selected boroughs / minimum rides."))
+      }
+      d <- d %>% arrange(desc(.data[[m]])) %>% head(input$topn)
+      grp <- if ("Borough" %in% names(d)) d$Borough else NULL   # no borough for Service Zone level
+      metric_plot(d, m, "hbar", group = grp,
+                  title = paste0(metric_labels[[m]], " by ",
+                                 ifelse(side == "PU", "pickup ", "dropoff "), tolower(input$level)))
+    })
+    
+    output$tbl <- renderDT(dt_stats(summ(), filter = "top"))
+  })
+}
+
+# ----------------------------------------------------------------------------
+# 5. UI
+# ----------------------------------------------------------------------------
+ui <- dashboardPage(
+  skin = "yellow",
+  dashboardHeader(title = "NYC Taxi Tipping"),
+  dashboardSidebar(
+    width = 270,
+    sidebarMenu(
+      id = "tabs",
+      menuItem("Overview",         tabName = "overview", icon = icon("tachometer-alt")),
+      menuItem("Pickup location",  tabName = "pickup",   icon = icon("map-marker-alt")),
+      menuItem("Dropoff location", tabName = "dropoff",  icon = icon("flag-checkered")),
+      menuItem("Time of pickup",   tabName = "time",     icon = icon("clock")),
+      menuItem("Ride distance",    tabName = "distance", icon = icon("route")),
+      menuItem("Airport rides",    tabName = "airport",  icon = icon("plane")),
+      menuItem("Heat maps",        tabName = "heat",     icon = icon("th")),
+      menuItem("About / definitions", tabName = "about", icon = icon("info-circle"))
+    ),
+    hr(),
+    div(style = "padding: 0 15px;",
+        checkboxGroupInput("months", "Pickup month", choices = c("May" = 5, "June" = 6, "July" = 7),
+                           selected = c(5, 6, 7)),
+        checkboxGroupInput("pay", "Payment type", choices = PAY_LEVELS, selected = PAY_LEVELS),
+        helpText("Cash tips are not recorded in the data, so cash rides almost always show $0 tip. ",
+                 "Select 'Credit card' only to see actual tipping behaviour."),
+        selectInput("metric", "Chart metric", choices = metric_choices, selected = "avg_tip_pct"))
+  ),
+  dashboardBody(
+    tabItems(
+      # ---- Overview
+      tabItem("overview",
+              fluidRow(valueBoxOutput("vb_rides", 4), valueBoxOutput("vb_tips", 4),
+                       valueBoxOutput("vb_avgtip", 4)),
+              fluidRow(valueBoxOutput("vb_pct", 4), valueBoxOutput("vb_tipped", 4),
+                       valueBoxOutput("vb_est", 4)),
+              fluidRow(box(width = 12, title = "By payment type (month filter applies)",
+                           status = "primary", solidHeader = TRUE, DTOutput("pay_tbl")))),
+      
+      # ---- Pickup / dropoff
+      tabItem("pickup",  location_ui("pu", "Tipping by PICKUP location")),
+      tabItem("dropoff", location_ui("do", "Tipping by DROPOFF location")),
+      
+      # ---- Time
+      tabItem("time",
+              fluidRow(box(width = 12, status = "primary", solidHeader = TRUE,
+                           title = "Tipping by time of pickup",
+                           tabsetPanel(
+                             tabPanel("Hour of day", br(), plotlyOutput("hour_plot", height = "380px"),
+                                      br(), DTOutput("hour_tbl")),
+                             tabPanel("Day of week", br(), plotlyOutput("dow_plot", height = "380px"),
+                                      br(), DTOutput("dow_tbl")),
+                             tabPanel("Month", br(), plotlyOutput("month_plot", height = "380px"),
+                                      br(), DTOutput("month_tbl")),
+                             tabPanel("Calendar date", br(), plotlyOutput("date_plot", height = "380px"),
+                                      br(), DTOutput("date_tbl")),
+                             tabPanel("Day x Hour heat map", br(), plotlyOutput("dh_plot", height = "480px"))
+                           )))),
+      
+      # ---- Distance
+      tabItem("distance",
+              fluidRow(box(width = 12, status = "primary", solidHeader = TRUE,
+                           title = "Tipping by ride distance (10 distance bins from the project script)",
+                           plotlyOutput("dist_plot", height = "400px"), br(), DTOutput("dist_tbl")))),
+      
+      # ---- Airports
+      tabItem("airport",
+              fluidRow(box(width = 12, status = "primary", solidHeader = TRUE,
+                           title = "Rides to / from airports (Newark, JFK, LaGuardia)",
+                           radioButtons("ap_view", "View",
+                                        c("Ride type (to / from / both / none)" = "type",
+                                          "By airport and direction"            = "airport"),
+                                        inline = TRUE),
+                           plotlyOutput("ap_plot", height = "400px"), br(), DTOutput("ap_tbl"),
+                           helpText("In the 'By airport and direction' view, an airport-to-airport ride ",
+                                    "appears in both its 'To' and 'From' rows.")))),
+      
+      # ---- Heat maps
+      tabItem("heat",
+              fluidRow(
+                box(width = 3, status = "primary", solidHeader = TRUE, title = "Heat map controls",
+                    radioButtons("hm_level", "Location level", c("Borough", "Zone", "Service Zone")),
+                    selectInput("hm_metric", "Cell value",
+                                c("Share of all rides (%)"        = "share_rides",
+                                  "Share of all tip dollars (%)"  = "share_tips",
+                                  "% of rides that tipped"        = "pct_tipped",
+                                  "Avg tip % of pre-tip fare"     = "avg_tip_pct")),
+                    conditionalPanel("input.hm_level == 'Zone'",
+                                     sliderInput("hm_topn", "Top N zones (by rides) per axis",
+                                                 min = 10, max = 60, value = 25, step = 5)),
+                    checkboxInput("hm_cap", "Cap colour scale at 95th percentile of cells", TRUE),
+                    helpText("Rows = pickup location, columns = dropoff location. ",
+                             "'Share' cells show each pickup-dropoff pair's proportion of ",
+                             "ALL rides / tip dollars in the current filter, so the full matrix sums to 100%.")),
+                box(width = 9, status = "primary", solidHeader = TRUE, title = "Pickup x Dropoff heat map",
+                    textOutput("hm_note"), plotlyOutput("hm_plot", height = "720px")))),
+      
+      # ---- About
+      tabItem("about",
+              box(width = 12, title = "Definitions & notes", status = "primary", solidHeader = TRUE,
+                  tags$ul(
+                    tags$li(tags$b("Data: "), "NYC TLC yellow taxi trips, pickups May 1 - July 31 2019, ",
+                            "joined to the taxi zone lookup (Borough, Zone, Service Zone)."),
+                    tags$li(tags$b("Cleaning: "), "same rules as the project script - fare_amount > 0, ",
+                            "total_amount > 0, trip_distance >= 0, passenger_count >= 0, and unknown zones ",
+                            "(IDs 264/265) removed."),
+                    tags$li(tags$b("Total tips: "), "sum of tip_amount."),
+                    tags$li(tags$b("Average tip per ride (per fare): "), "mean tip_amount over all rides in the group, ",
+                            "including $0 tips."),
+                    tags$li(tags$b("Average tip % of pre-tip fare: "), "mean of each ride's tip_amount / ",
+                            "(total_amount - tip_amount) x 100. Rides with a tip above 100% of the fare (about 8.7K rides, ",
+                            "mostly $0.01-$2.50 fares with large tips) are treated as data errors and left out of this average."),
+                    tags$li(tags$b("% of rides that tipped: "), "share of rides with tip_amount > 0."),
+                    tags$li(tags$b("Estimated tip per ride: "), "average tip % x average pre-tip fare for the group - ",
+                            "i.e. the tip a typical ride in the group would be expected to generate."),
+                    tags$li(tags$b("Airport rides: "), "pickup or dropoff in LocationID 1 (Newark), 132 (JFK) or 138 (LaGuardia)."),
+                    tags$li(tags$b("Cash caveat: "), "per the TLC data dictionary, cash tips are not recorded, so ",
+                            "cash rides drag down every tip statistic. Use the Payment type filter to isolate credit-card rides."),
+                    tags$li(tags$b("Performance: "), "the dashboard reads pre-aggregated tables built once from the parquet files, ",
+                            "so all filters respond instantly.")
+                  )))
+    )
+  )
+)
+
+# ----------------------------------------------------------------------------
+# 6. SERVER
+# ----------------------------------------------------------------------------
+server <- function(input, output, session) {
+  
+  # ---- shared filtered data -------------------------------------------------
+  months_sel <- reactive({ req(length(input$months) > 0); as.integer(input$months) })
+  pay_sel    <- reactive({ req(length(input$pay) > 0); input$pay })
+  
+  od_f <- reactive(od %>% filter(month %in% months_sel(), pay %in% pay_sel()))
+  tm_f <- reactive(tm %>% filter(month %in% months_sel(), pay %in% pay_sel()))
+  ds_f <- reactive(ds %>% filter(month %in% months_sel(), pay %in% pay_sel()))
+  metric <- reactive(input$metric)
+  
+  # ---- Overview -------------------------------------------------------------
+  tot <- reactive({
+    d <- od_f(); req(nrow(d) > 0)
+    d %>% summarise(across(all_of(SUM_COLS), sum)) %>% add_metrics()
+  })
+  output$vb_rides  <- renderValueBox(valueBox(comma(tot()$rides), "Rides analysed", icon = icon("taxi"), color = "yellow"))
+  output$vb_tips   <- renderValueBox(valueBox(dollar(tot()$total_tips, accuracy = 1), "Total tips", icon = icon("dollar-sign"), color = "green"))
+  output$vb_avgtip <- renderValueBox(valueBox(dollar(tot()$avg_tip, accuracy = 0.01), "Average tip per ride", icon = icon("coins"), color = "blue"))
+  output$vb_pct    <- renderValueBox(valueBox(paste0(round(tot()$avg_tip_pct, 2), "%"), "Average tip % of pre-tip fare", icon = icon("percent"), color = "purple"))
+  output$vb_tipped <- renderValueBox(valueBox(paste0(round(tot()$pct_tipped, 1), "%"), "Rides that tipped", icon = icon("hand-holding-usd"), color = "orange"))
+  output$vb_est    <- renderValueBox(valueBox(dollar(tot()$est_tip, accuracy = 0.01), "Estimated tip per ride", icon = icon("calculator"), color = "teal"))
+  
+  output$pay_tbl <- renderDT({
+    d <- od %>% filter(month %in% months_sel()) %>% roll("pay") %>% rename(`Payment type` = pay)
+    dt_stats(d, page = 5)
+  })
+  
+  # ---- Pickup / dropoff modules --------------------------------------------
+  location_server("pu", od_f, "PU", metric)
+  location_server("do", od_f, "DO", metric)
+  
+  # ---- Time of pickup -------------------------------------------------------
+  hour_df <- reactive({
+    d <- roll(tm_f(), "hour")
+    d$Hour <- sprintf("%02d:00", d$hour)
+    d %>% select(Hour, everything(), -hour)
+  })
+  output$hour_plot <- renderPlotly(metric_plot(hour_df(), metric(), "bar", "By hour of pickup"))
+  output$hour_tbl  <- renderDT(dt_stats(hour_df(), page = 24))
+  
+  dow_df <- reactive({
+    d <- roll(tm_f(), "dow")
+    d$`Day of week` <- DAYS[d$dow]
+    d %>% select(`Day of week`, everything(), -dow)
+  })
+  output$dow_plot <- renderPlotly(metric_plot(dow_df(), metric(), "bar", "By day of week"))
+  output$dow_tbl  <- renderDT(dt_stats(dow_df(), page = 7))
+  
+  month_df <- reactive({
+    d <- roll(tm_f(), "month")
+    d$Month <- MONTHS[as.character(d$month)]
+    d %>% select(Month, everything(), -month)
+  })
+  output$month_plot <- renderPlotly(metric_plot(month_df(), metric(), "bar", "By month"))
+  output$month_tbl  <- renderDT(dt_stats(month_df(), page = 3))
+  
+  date_df <- reactive({
+    d <- roll(tm_f(), "date")
+    d$Date <- d$date
+    d %>% select(Date, everything(), -date)
+  })
+  output$date_plot <- renderPlotly(metric_plot(date_df(), metric(), "line", "By calendar date"))
+  output$date_tbl  <- renderDT(dt_stats(date_df(), page = 15))
+  
+  output$dh_plot <- renderPlotly({
+    d <- roll(tm_f(), c("dow", "hour")); m <- metric()
+    z <- matrix(NA_real_, 7, 24)
+    z[cbind(d$dow, d$hour + 1)] <- d[[m]]
+    hrs <- sprintf("%02d:00", 0:23)
+    plot_ly(x = hrs, y = DAYS, z = z, type = "heatmap", colorscale = BLUE_SCALE,
+            hoverinfo = "text",
+            text = outer(DAYS, hrs, function(a, b) paste0(a, " ", b)) ,
+            colorbar = list(title = metric_labels[[m]])) %>%
+      layout(title = paste0(metric_labels[[m]], " by day and hour"),
+             xaxis = list(title = "Hour of pickup", categoryorder = "array", categoryarray = hrs),
+             yaxis = list(title = "", autorange = "reversed", categoryorder = "array", categoryarray = DAYS))
+  })
+  
+  # ---- Distance -------------------------------------------------------------
+  dist_df <- reactive({
+    d <- roll(ds_f(), "dist_bin")
+    d$`Distance (miles)` <- as.character(d$dist_bin)
+    d %>% select(`Distance (miles)`, everything(), -dist_bin)
+  })
+  output$dist_plot <- renderPlotly(metric_plot(dist_df(), metric(), "bar", "By ride distance (miles)"))
+  output$dist_tbl  <- renderDT(dt_stats(dist_df(), page = 10))
+  
+  # ---- Airports -------------------------------------------------------------
+  ap_df <- reactive({
+    d <- od_f()
+    if (input$ap_view == "type") {
+      d %>%
+        mutate(`Ride type` = factor(case_when(
+          !is.na(PU_Airport) & !is.na(DO_Airport) ~ "Airport to airport",
+          !is.na(DO_Airport)                      ~ "To airport",
+          !is.na(PU_Airport)                      ~ "From airport",
+          TRUE                                    ~ "Non-airport"),
+          levels = c("To airport", "From airport", "Airport to airport", "Non-airport"))) %>%
+        roll("Ride type")
+    } else {
+      to   <- d %>% filter(!is.na(DO_Airport)) %>% mutate(`Airport trip` = paste("To", DO_Airport))
+      from <- d %>% filter(!is.na(PU_Airport)) %>% mutate(`Airport trip` = paste("From", PU_Airport))
+      non  <- d %>% filter(is.na(PU_Airport), is.na(DO_Airport)) %>%
+        mutate(`Airport trip` = "Non-airport (baseline)")
+      bind_rows(to, from, non) %>% roll("Airport trip")
+    }
+  })
+  output$ap_plot <- renderPlotly(metric_plot(ap_df(), metric(), "hbar", "Airport vs non-airport rides"))
+  output$ap_tbl  <- renderDT(dt_stats(ap_df(), page = 10))
+  
+  # ---- Heat maps ------------------------------------------------------------
+  hm <- reactive({
+    lvl    <- input$hm_level
+    pu_col <- switch(lvl, "Borough" = "PU_Borough", "Zone" = "PU_Zone", "Service Zone" = "PU_Service")
+    do_col <- sub("^PU_", "DO_", pu_col)
+    
+    d <- od_f() %>%
+      group_by(PU = .data[[pu_col]], DO = .data[[do_col]]) %>%
+      summarise(across(all_of(SUM_COLS), sum), .groups = "drop")
+    req(nrow(d) > 0)
+    
+    tot_r <- sum(d$rides); tot_t <- sum(d$tip_sum)
+    d <- add_metrics(d) %>%
+      mutate(share_rides = 100 * rides / tot_r, share_tips = 100 * tip_sum / tot_t)
+    
+    pu_order  <- d %>% group_by(PU) %>% summarise(r = sum(rides), .groups = "drop") %>% arrange(desc(r)) %>% pull(PU)
+    dos_order <- d %>% group_by(DO) %>% summarise(r = sum(rides), .groups = "drop") %>% arrange(desc(r)) %>% pull(DO)
+    if (lvl == "Zone") {
+      n <- input$hm_topn
+      pu_order  <- head(pu_order, n)
+      dos_order <- head(dos_order, n)
+    }
+    d <- d %>% filter(PU %in% pu_order, DO %in% dos_order)
+    list(d = d, pu = pu_order, dos = dos_order, coverage = 100 * sum(d$rides) / tot_r)
+  })
+  
+  output$hm_note <- renderText({
+    h <- hm()
+    paste0("Cells shown cover ", round(h$coverage, 1), "% of all rides in the current filter. ",
+           "Hover a cell for rides, tips, % tipped and average tip.")
+  })
+  
+  output$hm_plot <- renderPlotly({
+    h <- hm(); d <- h$d; m <- input$hm_metric
+    z  <- matrix(NA_real_, length(h$pu), length(h$dos))
+    tx <- matrix("No rides", length(h$pu), length(h$dos))
+    idx <- cbind(match(d$PU, h$pu), match(d$DO, h$dos))
+    z[idx]  <- d[[m]]
+    tx[idx] <- sprintf(
+      "Pickup: %s<br>Dropoff: %s<br>Rides: %s (%.2f%% of all rides)<br>Tips: %s (%.2f%% of all tips)<br>%% rides tipped: %.1f%%<br>Avg tip %%: %.1f%%<br>Avg tip: $%.2f",
+      d$PU, d$DO, comma(d$rides), d$share_rides, dollar(d$tip_sum, accuracy = 1), d$share_tips,
+      d$pct_tipped, d$avg_tip_pct, d$avg_tip)
+    req(any(!is.na(z)))
+    zmax <- if (isTRUE(input$hm_cap)) unname(quantile(z, 0.95, na.rm = TRUE)) else max(z, na.rm = TRUE)
+    zmin <- min(z, na.rm = TRUE)
+    lab  <- c(share_rides = "Share of all rides (%)", share_tips = "Share of all tip $ (%)",
+              pct_tipped = "% rides tipped", avg_tip_pct = "Avg tip %")[[m]]
+    
+    plot_ly(x = h$dos, y = h$pu, z = z, type = "heatmap", colorscale = BLUE_SCALE,
+            zmin = zmin, zmax = zmax, text = tx, hoverinfo = "text",
+            colorbar = list(title = lab)) %>%
+      layout(xaxis = list(title = "Dropoff location", tickangle = -45, categoryorder = "array", categoryarray = h$dos),
+             yaxis = list(title = "Pickup location", autorange = "reversed", categoryorder = "array", categoryarray = h$pu),
+             margin = list(b = 140, l = 150))
+  })
+}
+
+shinyApp(ui, server)
