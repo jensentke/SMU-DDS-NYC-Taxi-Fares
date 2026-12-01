@@ -15,7 +15,11 @@
 #  Run with:   shiny::runApp("path/to/folder")
 #
 #  Packages:   install.packages(c("shiny","shinydashboard","dplyr","readr",
-#                                 "arrow","lubridate","DT","plotly","scales"))
+#                                 "lubridate","DT","plotly","scales"))
+#              plus install.packages("arrow") ONLY for the one-time local build
+#
+#  DEPLOYING (e.g. Posit Connect Cloud): upload app.R + taxi_tip_aggregates_v2.rds +
+#  taxi_zone_lookup csv ONLY. Do NOT upload the parquet files.
 ###############################################################################
 
 suppressPackageStartupMessages({
@@ -23,7 +27,6 @@ suppressPackageStartupMessages({
   library(shinydashboard)
   library(dplyr)
   library(readr)
-  library(arrow)
   library(lubridate)
   library(DT)
   library(plotly)
@@ -36,7 +39,7 @@ suppressPackageStartupMessages({
 # Folder holding the parquet files + zone lookup csv. Use "." if they sit next to app.R,
 # otherwise put the full path, e.g.  DATA_DIR <- "C:/Users/you/Downloads/taxi"
 # (use forward slashes, even on Windows)
-DATA_DIR   <- "C:/Users/tyler.jensen/OneDrive - POWER SONIC CORPORATION/Documents"
+DATA_DIR   <- "."
 CACHE_FILE <- file.path(DATA_DIR, "taxi_tip_aggregates_v2.rds")   # v2: tip % > 100% excluded
 
 SUM_COLS    <- c("rides", "tipped", "tip_sum", "fare_sum", "tippct_sum", "tippct_n")
@@ -82,7 +85,8 @@ build_aggregates <- function(parquet_files) {
   
   parts <- lapply(parquet_files, function(f) {
     message("Reading and summarising ", basename(f), " ...")
-    d <- read_parquet(f, col_select = all_of(keep))
+    # arrow is only needed for this one-time build, so it is loaded lazily (not needed when deployed)
+    d <- getExportedValue("arrow", "read_parquet")(f, col_select = all_of(keep))
     
     d <- d %>%
       filter(
@@ -141,7 +145,9 @@ if (file.exists(CACHE_FILE)) {
   pq <- list.files(DATA_DIR, pattern = "yellow_tripdata_2019-0[567].*\\.parquet$",
                    full.names = TRUE, ignore.case = TRUE)
   if (length(pq) == 0)
-    stop("No yellow_tripdata_2019-05/06/07 parquet files found.\n",
+    stop("Cached summary file '", basename(CACHE_FILE), "' not found next to app.R, and no parquet files either.\n",
+         "  When deploying, upload taxi_tip_aggregates_v2.rds with the app (build it by running the app locally once).\n",
+         "  No yellow_tripdata_2019-05/06/07 parquet files found.\n",
          "  Folder searched: ", normalizePath(DATA_DIR, mustWork = FALSE), "\n",
          "  Files seen there: ", paste(head(list.files(DATA_DIR), 15), collapse = ", "), "\n",
          "  Fix: move the parquet files into that folder, or set DATA_DIR at the top of app.R.")
@@ -655,3 +661,4 @@ server <- function(input, output, session) {
 }
 
 shinyApp(ui, server)
+
