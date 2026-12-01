@@ -292,7 +292,7 @@ tips_Zone <- taxi_clean %>%                                           ### Zones 
     percent_tipped   = mean(tip_amount > 0, na.rm = TRUE),
     avg_tip_pct_fare = mean(ifelse(fare_pretip > 0, tip_amount / fare_pretip, NA), na.rm = TRUE),
     avg_nominal_tip  = mean(tip_amount, na.rm = TRUE),
-    total_tips = round(sum(tip_amount, na.rm = TRUE), 2),
+    total_tips       = round(sum(tip_amount, na.rm = TRUE), 2),
     .groups = "drop"
   ) %>%
   arrange(desc(avg_tip_pct_fare)) %>%
@@ -301,7 +301,7 @@ tips_Zone <- taxi_clean %>%                                           ### Zones 
     percent_tipped   = percent(percent_tipped, accuracy = 0.1),
     avg_tip_pct_fare = percent(avg_tip_pct_fare, accuracy = 0.1),
     avg_nominal_tip  = dollar(avg_nominal_tip, accuracy = 0.01),
-    total_tips = round(sum(tip_amount, na.rm = TRUE), 2),
+    total_tips       = dollar(total_tips, accuracy = .01)
   )
 
 #View summary#
@@ -707,6 +707,8 @@ ggplot(dropoff_analysis, aes(x = avg_distance, y = avg_tip)) +
     y     = "Average Tip ($)"
   ) +
   theme_clean()
+
+### Predicted tips will not run without running code below, these are here as visual references to keep code clean. 
 
 #Plot actual vs predicted tips#
 ggplot(prediction_plot, aes(Actual, Predicted)) +
