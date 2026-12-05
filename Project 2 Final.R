@@ -773,7 +773,7 @@ TukeyHSD(tip_aov_interact, which = "pickup_hour")                   ### specifie
 TukeyHSD(tip_aov_interact, which = "dist_bin")                     ### specifies best distance bin compared to others
 
 #Free memory before running the tip percentage ANOVA#
-rm(list = intersect(c("taxi_5", "taxi_6", "taxi_7", "taxi_summer2019",
+rm(list = intersect(c("taxi_5", "taxi_6", "taxi_7", "taxi_summer2019"
                       , "taxi_sample", "tip_aov", "tip_aov_interact"), ls()))
 gc()
 
